@@ -35,12 +35,18 @@ const isSameDate = (first, second) => {
 // Validate level 4 reviewer assignment
 // --------------------------------------------------
 
-const validateLevel4Reviewer = async (reviewerId) => {
-    const assignment = await ApprovalAssignment.findOne({
+const validateLevel4Reviewer = async (reviewerId, session = null) => {
+    let query = ApprovalAssignment.findOne({
         level: 4,
         user: reviewerId,
         isActive: true
     });
+
+    if (session) {
+        query = query.session(session);
+    }
+
+    const assignment = await query;
 
     if (!assignment) {
         throw createError(
@@ -256,7 +262,6 @@ const createDutyExchange = async ({
         requesterAssignment: requesterAssignment._id,
         requestedAssignment: requestedAssignment._id,
 
-        // Preserve each officer's original date
         requesterOriginalDate: requesterAssignment.date,
         requestedOriginalDate: requestedAssignment.date,
 
@@ -319,11 +324,18 @@ const validateNoConsecutiveAssignments = async ({
     requesterAssignmentId,
     requestedAssignmentId,
     requesterId,
-    requestedOfficerId
+    requestedOfficerId,
+    session = null
 }) => {
-    const assignments = await DutyAssignment.find({
+    let query = DutyAssignment.find({
         dutySchedule: scheduleId
     }).sort({ date: 1 });
+
+    if (session) {
+        query = query.session(session);
+    }
+
+    const assignments = await query;
 
     const simulatedAssignments = assignments.map(assignment => {
         let officerId = assignment.officer;
@@ -361,7 +373,7 @@ const validateNoConsecutiveAssignments = async ({
 };
 
 // --------------------------------------------------
-// Review exchange request
+// Review exchange request using MongoDB Transaction
 // --------------------------------------------------
 
 const reviewDutyExchange = async ({
@@ -381,208 +393,183 @@ const reviewDutyExchange = async ({
         throw createError("ملاحظات المراجعة تجاوزت الحد المسموح");
     }
 
-    await validateLevel4Reviewer(reviewerId);
-
-    const exchange = await DutyExchange.findById(exchangeId);
-
-    if (!exchange) {
-        throw createError("طلب التبادل غير موجود", 404);
-    }
-
-    if (exchange.status !== "pending") {
-        throw createError(
-            "تمت مراجعة طلب التبادل من قبل"
-        );
-    }
-
-    // Reject request
-    if (decision === "rejected") {
-        exchange.status = "rejected";
-        exchange.reviewedBy = reviewerId;
-        exchange.reviewedAt = new Date();
-        exchange.reviewNote = reviewNote.trim();
-
-        await exchange.save();
-
-        return exchange;
-    }
-
-    // Approve request
-    const schedule = await DutySchedule.findById(
-        exchange.dutySchedule
-    );
-
-    if (!schedule || schedule.status !== "published") {
-        throw createError(
-            "الجدول غير موجود أو لم يعد منشورًا"
-        );
-    }
-
-    const requesterAssignment = await DutyAssignment.findOne({
-        _id: exchange.requesterAssignment,
-        dutySchedule: exchange.dutySchedule
-    });
-
-    const requestedAssignment = await DutyAssignment.findOne({
-        _id: exchange.requestedAssignment,
-        dutySchedule: exchange.dutySchedule
-    });
-
-    if (!requesterAssignment || !requestedAssignment) {
-        throw createError(
-            "أحد التكليفين لم يعد موجودًا"
-        );
-    }
-
-    // Ensure assignments have not changed since request creation
-    if (
-        !sameId(requesterAssignment.officer, exchange.requester) ||
-        !sameId(requestedAssignment.officer, exchange.requestedOfficer) ||
-        !isSameDate(
-            requesterAssignment.date,
-            exchange.requesterOriginalDate
-        ) ||
-        !isSameDate(
-            requestedAssignment.date,
-            exchange.requestedOriginalDate
-        )
-    ) {
-        throw createError(
-            "تغيرت بيانات أحد التكليفين منذ تقديم الطلب"
-        );
-    }
-
-    // Ensure both officers are still active
-    const activeOfficers = await User.find({
-        _id: {
-            $in: [
-                exchange.requester,
-                exchange.requestedOfficer
-            ]
-        },
-        accountStatus: "active",
-        isActive: true
-    }).select("_id");
-
-    if (activeOfficers.length !== 2) {
-        throw createError(
-            "أحد الضابطين لم يعد حسابه نشطًا"
-        );
-    }
-
-    // Validate no consecutive duty days after swapping
-    await validateNoConsecutiveAssignments({
-        scheduleId: exchange.dutySchedule,
-        requesterAssignmentId: exchange.requesterAssignment,
-        requestedAssignmentId: exchange.requestedAssignment,
-        requesterId: exchange.requester,
-        requestedOfficerId: exchange.requestedOfficer
-    });
-
-    // Perform the actual exchange
-    let requesterUpdated = false;
-    let requestedUpdated = false;
+    const session = await mongoose.startSession();
 
     try {
-        const firstResult = await DutyAssignment.updateOne(
-            {
-                _id: requesterAssignment._id,
-                officer: exchange.requester,
-                date: exchange.requesterOriginalDate
-            },
-            {
-                $set: {
-                    officer: exchange.requestedOfficer,
-                    updatedBy: reviewerId,
-                    isManuallyUpdated: true
-                }
+        await session.withTransaction(async () => {
+            await validateLevel4Reviewer(reviewerId, session);
+
+            const exchange = await DutyExchange.findById(
+                exchangeId
+            ).session(session);
+
+            if (!exchange) {
+                throw createError("طلب التبادل غير موجود", 404);
             }
-        );
 
-        if (firstResult.modifiedCount !== 1) {
-            throw createError(
-                "تعذر تحديث التكليف الأول، ربما تم تعديله بالفعل"
-            );
-        }
-
-        requesterUpdated = true;
-
-        const secondResult = await DutyAssignment.updateOne(
-            {
-                _id: requestedAssignment._id,
-                officer: exchange.requestedOfficer,
-                date: exchange.requestedOriginalDate
-            },
-            {
-                $set: {
-                    officer: exchange.requester,
-                    updatedBy: reviewerId,
-                    isManuallyUpdated: true
-                }
+            if (exchange.status !== "pending") {
+                throw createError(
+                    "تمت مراجعة طلب التبادل من قبل"
+                );
             }
-        );
 
-        if (secondResult.modifiedCount !== 1) {
-            throw createError(
-                "تعذر تحديث التكليف الثاني"
-            );
-        }
+            // Reject request
+            if (decision === "rejected") {
+                exchange.status = "rejected";
+                exchange.reviewedBy = reviewerId;
+                exchange.reviewedAt = new Date();
+                exchange.reviewNote = reviewNote.trim();
 
-        requestedUpdated = true;
+                await exchange.save({ session });
 
-        exchange.status = "approved";
-        exchange.reviewedBy = reviewerId;
-        exchange.reviewedAt = new Date();
-        exchange.reviewNote = reviewNote.trim();
+                return;
+            }
 
-        await exchange.save();
+            // ------------------------------------------
+            // Approve request
+            // ------------------------------------------
 
-    } catch (error) {
-        // Roll back any assignment already changed
-        if (requesterUpdated) {
-            await DutyAssignment.updateOne(
+            const schedule = await DutySchedule.findById(
+                exchange.dutySchedule
+            ).session(session);
+
+            if (!schedule || schedule.status !== "published") {
+                throw createError(
+                    "الجدول غير موجود أو لم يعد منشورًا"
+                );
+            }
+
+            const requesterAssignment = await DutyAssignment.findOne({
+                _id: exchange.requesterAssignment,
+                dutySchedule: exchange.dutySchedule
+            }).session(session);
+
+            const requestedAssignment = await DutyAssignment.findOne({
+                _id: exchange.requestedAssignment,
+                dutySchedule: exchange.dutySchedule
+            }).session(session);
+
+            if (!requesterAssignment || !requestedAssignment) {
+                throw createError(
+                    "أحد التكليفين لم يعد موجودًا"
+                );
+            }
+
+            // Ensure assignments have not changed
+            if (
+                !sameId(requesterAssignment.officer, exchange.requester) ||
+                !sameId(requestedAssignment.officer, exchange.requestedOfficer) ||
+                !isSameDate(
+                    requesterAssignment.date,
+                    exchange.requesterOriginalDate
+                ) ||
+                !isSameDate(
+                    requestedAssignment.date,
+                    exchange.requestedOriginalDate
+                )
+            ) {
+                throw createError(
+                    "تغيرت بيانات أحد التكليفين منذ تقديم الطلب"
+                );
+            }
+
+            // Ensure both officers are still active
+            const activeOfficers = await User.find({
+                _id: {
+                    $in: [
+                        exchange.requester,
+                        exchange.requestedOfficer
+                    ]
+                },
+                accountStatus: "active",
+                isActive: true
+            })
+                .select("_id")
+                .session(session);
+
+            if (activeOfficers.length !== 2) {
+                throw createError(
+                    "أحد الضابطين لم يعد حسابه نشطًا"
+                );
+            }
+
+            // Validate no consecutive duty days
+            await validateNoConsecutiveAssignments({
+                scheduleId: exchange.dutySchedule,
+                requesterAssignmentId: exchange.requesterAssignment,
+                requestedAssignmentId: exchange.requestedAssignment,
+                requesterId: exchange.requester,
+                requestedOfficerId: exchange.requestedOfficer,
+                session
+            });
+
+            // Update first assignment
+            const firstResult = await DutyAssignment.updateOne(
                 {
                     _id: requesterAssignment._id,
-                    officer: exchange.requestedOfficer
-                },
-                {
-                    $set: {
-                        officer: exchange.requester,
-                        updatedBy: requesterAssignment.updatedBy,
-                        isManuallyUpdated:
-                            requesterAssignment.isManuallyUpdated
-                    }
-                }
-            );
-        }
-
-        if (requestedUpdated) {
-            await DutyAssignment.updateOne(
-                {
-                    _id: requestedAssignment._id,
-                    officer: exchange.requester
+                    officer: exchange.requester,
+                    date: exchange.requesterOriginalDate
                 },
                 {
                     $set: {
                         officer: exchange.requestedOfficer,
-                        updatedBy: requestedAssignment.updatedBy,
-                        isManuallyUpdated:
-                            requestedAssignment.isManuallyUpdated
+                        updatedBy: reviewerId,
+                        isManuallyUpdated: true
                     }
-                }
+                },
+                { session }
             );
-        }
 
-        throw error;
+            if (firstResult.modifiedCount !== 1) {
+                throw createError(
+                    "تعذر تحديث التكليف الأول، ربما تم تعديله بالفعل"
+                );
+            }
+
+            // Update second assignment
+            const secondResult = await DutyAssignment.updateOne(
+                {
+                    _id: requestedAssignment._id,
+                    officer: exchange.requestedOfficer,
+                    date: exchange.requestedOriginalDate
+                },
+                {
+                    $set: {
+                        officer: exchange.requester,
+                        updatedBy: reviewerId,
+                        isManuallyUpdated: true
+                    }
+                },
+                { session }
+            );
+
+            if (secondResult.modifiedCount !== 1) {
+                throw createError(
+                    "تعذر تحديث التكليف الثاني"
+                );
+            }
+
+            // Approve exchange request
+            exchange.status = "approved";
+            exchange.reviewedBy = reviewerId;
+            exchange.reviewedAt = new Date();
+            exchange.reviewNote = reviewNote.trim();
+
+            await exchange.save({ session });
+        });
+
+        // Return populated exchange after successful commit
+        return DutyExchange.findById(exchangeId)
+            .populate("requester", "personnelId fullName")
+            .populate("requestedOfficer", "personnelId fullName")
+            .populate("reviewedBy", "personnelId fullName")
+            .populate("requesterAssignment")
+            .populate("requestedAssignment")
+            .populate("dutySchedule");
+
+    } finally {
+        await session.endSession();
     }
-
-    return DutyExchange.findById(exchange._id)
-        .populate("requester", "personnelId fullName")
-        .populate("requestedOfficer", "personnelId fullName")
-        .populate("reviewedBy", "personnelId fullName")
-        .populate("requesterAssignment")
-        .populate("requestedAssignment")
-        .populate("dutySchedule");
 };
 
 // --------------------------------------------------

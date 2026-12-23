@@ -1,4 +1,5 @@
 
+const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
 
 const User = require("../users/user.model");
@@ -6,6 +7,7 @@ const Role = require("../roles/role.model");
 const Rank = require("../ranks/rank.model");
 
 const userService = require("../users/user.service");
+const { createAuditLog } = require("../auditLogs/audit-log.service");
 
 // Create standardized service errors
 const createError = (message, statusCode = 400) => {
@@ -30,11 +32,17 @@ const formatUser = (user) => ({
 // Check whether account is allowed to authenticate
 const validateAccountStatus = (user) => {
     if (user.accountStatus === "pending") {
-        throw createError("الحساب في انتظار موافقة مدير النظام", 403);
+        throw createError(
+            "الحساب في انتظار موافقة مدير النظام",
+            403
+        );
     }
 
     if (user.accountStatus === "rejected") {
-        throw createError("تم رفض طلب إنشاء الحساب", 403);
+        throw createError(
+            "تم رفض طلب إنشاء الحساب",
+            403
+        );
     }
 
     if (!user.isActive || user.accountStatus !== "active") {
@@ -68,6 +76,20 @@ const register = async ({
         throw createError("كلمة المرور يجب ألا تقل عن 6 أحرف");
     }
 
+    const normalizedPersonnelId = String(personnelId).trim();
+    const normalizedFullName = String(fullName).trim();
+    const normalizedJobTitle = String(jobTitle).trim();
+    const normalizedUsername = String(username).trim().toLowerCase();
+
+    if (
+        !normalizedPersonnelId ||
+        !normalizedFullName ||
+        !normalizedJobTitle ||
+        !normalizedUsername
+    ) {
+        throw createError("جميع البيانات الأساسية مطلوبة");
+    }
+
     // Check rank
     const rank = await Rank.findOne({
         _id: rankId,
@@ -94,13 +116,10 @@ const register = async ({
         section
     });
 
-    // Normalize username
-    const normalizedUsername = username.trim().toLowerCase();
-
     // Check duplicate personnel ID or username
     const existingUser = await User.findOne({
         $or: [
-            { personnelId: personnelId.trim() },
+            { personnelId: normalizedPersonnelId },
             { username: normalizedUsername }
         ]
     });
@@ -112,24 +131,57 @@ const register = async ({
         );
     }
 
-    // Create pending officer account
-    const user = await User.create({
-        personnelId: personnelId.trim(),
-        fullName: fullName.trim(),
-        rank: rank._id,
-        jobTitle: jobTitle.trim(),
-        department: departmentId,
-        section: section?.trim() || null,
-        username: normalizedUsername,
-        password,
-        role: officerRole._id,
-        accountStatus: "pending",
-        isActive: true
-    });
+    const session = await mongoose.startSession();
 
-    await user.populate("role", "code permissions");
+    let createdUser;
 
-    return formatUser(user);
+    try {
+        await session.withTransaction(async () => {
+            // Create pending officer account
+            const users = await User.create(
+                [
+                    {
+                        personnelId: normalizedPersonnelId,
+                        fullName: normalizedFullName,
+                        rank: rank._id,
+                        jobTitle: normalizedJobTitle,
+                        department: departmentId,
+                        section: section?.trim() || null,
+                        username: normalizedUsername,
+                        password,
+                        role: officerRole._id,
+                        accountStatus: "pending",
+                        isActive: true
+                    }
+                ],
+                { session }
+            );
+
+            createdUser = users[0];
+
+            // Record account creation in audit log
+            await createAuditLog({
+                actor: null,
+                action: "USER_REGISTERED",
+                entityType: "user",
+                entityId: createdUser._id,
+                description: `تم إنشاء طلب تسجيل جديد للضابط ${normalizedFullName}`,
+                metadata: {
+                    personnelId: normalizedPersonnelId,
+                    username: normalizedUsername,
+                    accountStatus: "pending",
+                    isActive: true
+                },
+                session
+            });
+        });
+    } finally {
+        await session.endSession();
+    }
+
+    await createdUser.populate("role", "code permissions");
+
+    return formatUser(createdUser);
 };
 
 // Authenticate user with username and password
