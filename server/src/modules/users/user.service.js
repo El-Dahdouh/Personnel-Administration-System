@@ -1,4 +1,6 @@
 
+const mongoose = require("mongoose");
+
 const User = require("./user.model");
 const Role = require("../roles/role.model");
 const Rank = require("../ranks/rank.model");
@@ -19,7 +21,8 @@ const recordUserAuditLog = async ({
     description,
     metadata = {},
     ipAddress = null,
-    userAgent = null
+    userAgent = null,
+    session = null
 }) => {
     await createAuditLog({
         actor,
@@ -29,7 +32,8 @@ const recordUserAuditLog = async ({
         description,
         metadata,
         ipAddress,
-        userAgent
+        userAgent,
+        session
     });
 };
 
@@ -123,95 +127,121 @@ const getPendingUsers = async () => {
 
 // Approve a pending registration request
 const approveUser = async (userId, auditContext = {}) => {
-    const user = await User.findOneAndUpdate(
-        {
-            _id: userId,
-            accountStatus: "pending"
-        },
-        {
-            $set: {
-                accountStatus: "active",
-                isActive: true
-            }
-        },
-        {
-            new: true,
-            runValidators: true
-        }
-    );
+    const session = await mongoose.startSession();
+    let updatedUser;
 
-    if (!user) {
-        throw createError(
-            "طلب التسجيل غير موجود أو تمت مراجعته بالفعل",
-            404
-        );
+    try {
+        await session.withTransaction(async () => {
+            const user = await User.findOneAndUpdate(
+                {
+                    _id: userId,
+                    accountStatus: "pending"
+                },
+                {
+                    $set: {
+                        accountStatus: "active",
+                        isActive: true
+                    }
+                },
+                {
+                    new: true,
+                    runValidators: true,
+                    session
+                }
+            );
+
+            if (!user) {
+                throw createError(
+                    "طلب التسجيل غير موجود أو تمت مراجعته بالفعل",
+                    404
+                );
+            }
+
+            await recordUserAuditLog({
+                ...auditContext,
+                action: "USER_APPROVED",
+                user,
+                description: `تمت الموافقة على تسجيل الضابط ${user.fullName}`,
+                metadata: {
+                    personnelId: user.personnelId,
+                    previousStatus: "pending",
+                    newStatus: "active",
+                    isActive: true
+                },
+                session
+            });
+
+            updatedUser = user;
+        });
+    } finally {
+        await session.endSession();
     }
 
-    await recordUserAuditLog({
-        ...auditContext,
-        action: "USER_APPROVED",
-        user,
-        description: `تمت الموافقة على تسجيل الضابط ${user.fullName}`,
-        metadata: {
-            personnelId: user.personnelId,
-            previousStatus: "pending",
-            newStatus: "active",
-            isActive: true
-        }
-    });
-
-    const updatedUser = await populateUser(
-        User.findById(user._id)
+    const populatedUser = await populateUser(
+        User.findById(updatedUser._id)
     );
 
-    return formatUser(updatedUser);
+    return formatUser(populatedUser);
 };
 
 // Reject a pending registration request
 const rejectUser = async (userId, auditContext = {}) => {
-    const user = await User.findOneAndUpdate(
-        {
-            _id: userId,
-            accountStatus: "pending"
-        },
-        {
-            $set: {
-                accountStatus: "rejected",
-                isActive: false
-            }
-        },
-        {
-            new: true,
-            runValidators: true
-        }
-    );
+    const session = await mongoose.startSession();
+    let updatedUser;
 
-    if (!user) {
-        throw createError(
-            "طلب التسجيل غير موجود أو تمت مراجعته بالفعل",
-            404
-        );
+    try {
+        await session.withTransaction(async () => {
+            const user = await User.findOneAndUpdate(
+                {
+                    _id: userId,
+                    accountStatus: "pending"
+                },
+                {
+                    $set: {
+                        accountStatus: "rejected",
+                        isActive: false
+                    }
+                },
+                {
+                    new: true,
+                    runValidators: true,
+                    session
+                }
+            );
+
+            if (!user) {
+                throw createError(
+                    "طلب التسجيل غير موجود أو تمت مراجعته بالفعل",
+                    404
+                );
+            }
+
+            await recordUserAuditLog({
+                ...auditContext,
+                action: "USER_REJECTED",
+                user,
+                description: `تم رفض تسجيل الضابط ${user.fullName}`,
+                metadata: {
+                    personnelId: user.personnelId,
+                    previousStatus: "pending",
+                    newStatus: "rejected",
+                    isActive: false
+                },
+                session
+            });
+
+            updatedUser = user;
+        });
+    } finally {
+        await session.endSession();
     }
 
-    await recordUserAuditLog({
-        ...auditContext,
-        action: "USER_REJECTED",
-        user,
-        description: `تم رفض تسجيل الضابط ${user.fullName}`,
-        metadata: {
-            personnelId: user.personnelId,
-            previousStatus: "pending",
-            newStatus: "rejected",
-            isActive: false
-        }
-    });
-
     return {
-        _id: user._id,
-        personnelId: user.personnelId,
-        fullName: user.fullName,
-        accountStatus: user.accountStatus,
-        isActive: user.isActive
+        _id: updatedUser._id,
+        personnelId: updatedUser.personnelId,
+        fullName: updatedUser.fullName,
+        accountStatus: updatedUser.accountStatus,
+        isActive: updatedUser.isActive
     };
 };
 
