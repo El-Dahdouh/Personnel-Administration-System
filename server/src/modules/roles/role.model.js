@@ -1,13 +1,9 @@
+
 const mongoose = require("mongoose");
 const PERMISSIONS = require("./permissions");
 
 const ROLE_CODES = [
     "officer",
-    "leave_approver_level_1",
-    "leave_approver_level_2",
-    "leave_approver_level_3",
-    "leave_approver_level_4",
-    "leave_approver_level_5",
     "system_admin"
 ];
 

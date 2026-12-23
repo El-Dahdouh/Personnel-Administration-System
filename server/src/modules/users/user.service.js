@@ -55,9 +55,16 @@ const getUserAuditSnapshot = (user) => ({
 const validateUserOrganization = async ({
     roleId,
     departmentId,
-    section
+    section,
+    session = null
 }) => {
-    const role = await Role.findById(roleId);
+    let roleQuery = Role.findById(roleId);
+
+    if (session) {
+        roleQuery = roleQuery.session(session);
+    }
+
+    const role = await roleQuery;
 
     if (!role) {
         throw createError("الدور الوظيفي غير موجود");
@@ -79,10 +86,16 @@ const validateUserOrganization = async ({
         throw createError("يجب تحديد الإدارة الرئيسية");
     }
 
-    const department = await Department.findOne({
+    let departmentQuery = Department.findOne({
         _id: departmentId,
         isActive: true
     });
+
+    if (session) {
+        departmentQuery = departmentQuery.session(session);
+    }
+
+    const department = await departmentQuery;
 
     if (!department) {
         throw createError("الإدارة الرئيسية غير موجودة أو غير نشطة");
@@ -328,156 +341,173 @@ const getUserById = async (userId) => {
 
 // Update basic user information
 const updateUser = async (userId, data, auditContext = {}) => {
-    const user = await User.findById(userId)
-        .populate("role", "code");
+    const session = await mongoose.startSession();
+    let result;
 
-    if (!user) {
-        throw createError("الضابط غير موجود", 404);
-    }
+    try {
+        await session.withTransaction(async () => {
+            const user = await User.findById(userId)
+                .session(session)
+                .populate("role", "code");
 
-    if (user.accountStatus === "pending") {
-        throw createError(
-            "لا يمكن تعديل بيانات حساب لم تتم الموافقة عليه"
-        );
-    }
+            if (!user) {
+                throw createError("الضابط غير موجود", 404);
+            }
 
-    const before = getUserAuditSnapshot(user);
+            if (user.accountStatus === "pending") {
+                throw createError(
+                    "لا يمكن تعديل بيانات حساب لم تتم الموافقة عليه"
+                );
+            }
 
-    const {
-        personnelId,
-        fullName,
-        rankId,
-        jobTitle,
-        departmentId,
-        section,
-        username
-    } = data;
+            const before = getUserAuditSnapshot(user);
 
-    if (personnelId !== undefined) {
-        const normalizedPersonnelId = String(personnelId).trim();
+            const {
+                personnelId,
+                fullName,
+                rankId,
+                jobTitle,
+                departmentId,
+                section,
+                username
+            } = data;
 
-        if (!normalizedPersonnelId) {
-            throw createError("الرقم العسكري مطلوب");
-        }
+            if (personnelId !== undefined) {
+                const normalizedPersonnelId = String(personnelId).trim();
 
-        const existing = await User.findOne({
-            personnelId: normalizedPersonnelId,
-            _id: { $ne: user._id }
+                if (!normalizedPersonnelId) {
+                    throw createError("الرقم العسكري مطلوب");
+                }
+
+                const existing = await User.findOne({
+                    personnelId: normalizedPersonnelId,
+                    _id: { $ne: user._id }
+                }).session(session);
+
+                if (existing) {
+                    throw createError("الرقم العسكري مسجل بالفعل", 409);
+                }
+
+                user.personnelId = normalizedPersonnelId;
+            }
+
+            if (username !== undefined) {
+                const normalizedUsername = String(username)
+                    .trim()
+                    .toLowerCase();
+
+                if (!normalizedUsername) {
+                    throw createError("اسم المستخدم مطلوب");
+                }
+
+                const existing = await User.findOne({
+                    username: normalizedUsername,
+                    _id: { $ne: user._id }
+                }).session(session);
+
+                if (existing) {
+                    throw createError("اسم المستخدم مسجل بالفعل", 409);
+                }
+
+                user.username = normalizedUsername;
+            }
+
+            if (fullName !== undefined) {
+                if (!String(fullName).trim()) {
+                    throw createError("اسم الضابط مطلوب");
+                }
+
+                user.fullName = String(fullName).trim();
+            }
+
+            if (jobTitle !== undefined) {
+                if (!String(jobTitle).trim()) {
+                    throw createError("المسمى الوظيفي مطلوب");
+                }
+
+                user.jobTitle = String(jobTitle).trim();
+            }
+
+            if (rankId !== undefined) {
+                const rank = await Rank.findOne({
+                    _id: rankId,
+                    isActive: true
+                }).session(session);
+
+                if (!rank) {
+                    throw createError("الرتبة غير موجودة أو غير نشطة");
+                }
+
+                user.rank = rank._id;
+            }
+
+            if (
+                departmentId !== undefined ||
+                section !== undefined
+            ) {
+                const newDepartmentId =
+                    departmentId !== undefined
+                        ? departmentId
+                        : user.department;
+
+                const newSection =
+                    section !== undefined
+                        ? String(section).trim() || null
+                        : user.section;
+
+                await validateUserOrganization({
+                    roleId: user.role._id,
+                    departmentId: newDepartmentId,
+                    section: newSection,
+                    session
+                });
+
+                user.department = newDepartmentId || null;
+                user.section = newSection;
+            }
+
+            await user.save({ session });
+
+            const updatedUser = await populateUser(
+                User.findById(user._id).session(session)
+            );
+
+            const after = getUserAuditSnapshot(updatedUser);
+            const changes = {};
+
+            for (const key of Object.keys(after)) {
+                if (
+                    String(before[key] ?? "") !==
+                    String(after[key] ?? "")
+                ) {
+                    changes[key] = {
+                        before: before[key],
+                        after: after[key]
+                    };
+                }
+            }
+
+            if (Object.keys(changes).length > 0) {
+                await recordUserAuditLog({
+                    ...auditContext,
+                    action: "USER_UPDATED",
+                    user: updatedUser,
+                    description: `تم تعديل بيانات الضابط ${updatedUser.fullName}`,
+                    metadata: {
+                        personnelId: updatedUser.personnelId,
+                        changes
+                    },
+                    session
+                });
+            }
+
+            result = formatUser(updatedUser);
         });
-
-        if (existing) {
-            throw createError("الرقم العسكري مسجل بالفعل", 409);
-        }
-
-        user.personnelId = normalizedPersonnelId;
+    } finally {
+        await session.endSession();
     }
 
-    if (username !== undefined) {
-        const normalizedUsername = String(username)
-            .trim()
-            .toLowerCase();
-
-        if (!normalizedUsername) {
-            throw createError("اسم المستخدم مطلوب");
-        }
-
-        const existing = await User.findOne({
-            username: normalizedUsername,
-            _id: { $ne: user._id }
-        });
-
-        if (existing) {
-            throw createError("اسم المستخدم مسجل بالفعل", 409);
-        }
-
-        user.username = normalizedUsername;
-    }
-
-    if (fullName !== undefined) {
-        if (!String(fullName).trim()) {
-            throw createError("اسم الضابط مطلوب");
-        }
-
-        user.fullName = String(fullName).trim();
-    }
-
-    if (jobTitle !== undefined) {
-        if (!String(jobTitle).trim()) {
-            throw createError("المسمى الوظيفي مطلوب");
-        }
-
-        user.jobTitle = String(jobTitle).trim();
-    }
-
-    if (rankId !== undefined) {
-        const rank = await Rank.findOne({
-            _id: rankId,
-            isActive: true
-        });
-
-        if (!rank) {
-            throw createError("الرتبة غير موجودة أو غير نشطة");
-        }
-
-        user.rank = rank._id;
-    }
-
-    if (
-        departmentId !== undefined ||
-        section !== undefined
-    ) {
-        const newDepartmentId =
-            departmentId !== undefined
-                ? departmentId
-                : user.department;
-
-        const newSection =
-            section !== undefined
-                ? String(section).trim() || null
-                : user.section;
-
-        await validateUserOrganization({
-            roleId: user.role._id,
-            departmentId: newDepartmentId,
-            section: newSection
-        });
-
-        user.department = newDepartmentId || null;
-        user.section = newSection;
-    }
-
-    await user.save();
-
-    const updatedUser = await User.findById(user._id)
-        .populate("rank", "name code level")
-        .populate("department", "name code")
-        .populate("role", "name code permissions");
-
-    const after = getUserAuditSnapshot(updatedUser);
-
-    const changes = {};
-
-    for (const key of Object.keys(after)) {
-        if (String(before[key] ?? "") !== String(after[key] ?? "")) {
-            changes[key] = {
-                before: before[key],
-                after: after[key]
-            };
-        }
-    }
-
-    await recordUserAuditLog({
-        ...auditContext,
-        action: "USER_UPDATED",
-        user: updatedUser,
-        description: `تم تعديل بيانات الضابط ${updatedUser.fullName}`,
-        metadata: {
-            personnelId: updatedUser.personnelId,
-            changes
-        }
-    });
-
-    return formatUser(updatedUser);
+    return result;
 };
 
 // Activate or deactivate user account
@@ -490,58 +520,71 @@ const updateUserStatus = async (
         throw createError("حالة الحساب غير صحيحة");
     }
 
-    const user = await User.findById(userId)
-        .populate("role", "code");
+    const session = await mongoose.startSession();
+    let result;
 
-    if (!user) {
-        throw createError("الضابط غير موجود", 404);
+    try {
+        await session.withTransaction(async () => {
+            const user = await User.findById(userId)
+                .session(session)
+                .populate("role", "code");
+
+            if (!user) {
+                throw createError("الضابط غير موجود", 404);
+            }
+
+            if (user.role.code === "system_admin") {
+                throw createError("لا يمكن تعطيل حساب مدير النظام");
+            }
+
+            if (user.accountStatus !== "active") {
+                throw createError(
+                    "يمكن تغيير حالة الحساب بعد الموافقة على التسجيل فقط"
+                );
+            }
+
+            const previousStatus = user.isActive;
+
+            if (previousStatus === isActive) {
+                throw createError(
+                    isActive
+                        ? "الحساب مفعّل بالفعل"
+                        : "الحساب معطّل بالفعل"
+                );
+            }
+
+            user.isActive = isActive;
+
+            await user.save({ session });
+
+            await recordUserAuditLog({
+                ...auditContext,
+                action: isActive
+                    ? "USER_ACTIVATED"
+                    : "USER_DEACTIVATED",
+                user,
+                description: isActive
+                    ? `تم تفعيل حساب الضابط ${user.fullName}`
+                    : `تم تعطيل حساب الضابط ${user.fullName}`,
+                metadata: {
+                    personnelId: user.personnelId,
+                    previousIsActive: previousStatus,
+                    newIsActive: isActive
+                },
+                session
+            });
+
+            const updatedUser = await populateUser(
+                User.findById(user._id).session(session)
+            );
+
+            result = formatUser(updatedUser);
+        });
+    } finally {
+        await session.endSession();
     }
 
-    if (user.role.code === "system_admin") {
-        throw createError("لا يمكن تعطيل حساب مدير النظام");
-    }
-
-    if (user.accountStatus !== "active") {
-        throw createError(
-            "يمكن تغيير حالة الحساب بعد الموافقة على التسجيل فقط"
-        );
-    }
-
-    const previousStatus = user.isActive;
-
-    if (previousStatus === isActive) {
-        throw createError(
-            isActive
-                ? "الحساب مفعّل بالفعل"
-                : "الحساب معطّل بالفعل"
-        );
-    }
-
-    user.isActive = isActive;
-
-    await user.save();
-
-    await recordUserAuditLog({
-        ...auditContext,
-        action: isActive
-            ? "USER_ACTIVATED"
-            : "USER_DEACTIVATED",
-        user,
-        description: isActive
-            ? `تم تفعيل حساب الضابط ${user.fullName}`
-            : `تم تعطيل حساب الضابط ${user.fullName}`,
-        metadata: {
-            personnelId: user.personnelId,
-            previousIsActive: previousStatus,
-            newIsActive: isActive
-        }
-    });
-
-    const updatedUser = await populateUser(
-        User.findById(user._id)
-    );
-
-    return formatUser(updatedUser);
+    return result;
 };
 
 module.exports = {

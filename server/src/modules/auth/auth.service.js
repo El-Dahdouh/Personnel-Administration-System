@@ -9,14 +9,12 @@ const Rank = require("../ranks/rank.model");
 const userService = require("../users/user.service");
 const { createAuditLog } = require("../auditLogs/audit-log.service");
 
-// Create standardized service errors
 const createError = (message, statusCode = 400) => {
     const error = new Error(message);
     error.statusCode = statusCode;
     return error;
 };
 
-// Return safe user data without password
 const formatUser = (user) => ({
     _id: user._id,
     personnelId: user.personnelId,
@@ -29,7 +27,6 @@ const formatUser = (user) => ({
     role: user.role
 });
 
-// Check whether account is allowed to authenticate
 const validateAccountStatus = (user) => {
     if (user.accountStatus === "pending") {
         throw createError(
@@ -90,7 +87,6 @@ const register = async ({
         throw createError("جميع البيانات الأساسية مطلوبة");
     }
 
-    // Check rank
     const rank = await Rank.findOne({
         _id: rankId,
         isActive: true
@@ -100,7 +96,6 @@ const register = async ({
         throw createError("الرتبة غير موجودة أو غير نشطة");
     }
 
-    // Assign officer role automatically
     const officerRole = await Role.findOne({
         code: "officer"
     });
@@ -109,14 +104,12 @@ const register = async ({
         throw createError("دور الضابط غير موجود في النظام", 500);
     }
 
-    // Validate department and section
     await userService.validateUserOrganization({
         roleId: officerRole._id,
         departmentId,
         section
     });
 
-    // Check duplicate personnel ID or username
     const existingUser = await User.findOne({
         $or: [
             { personnelId: normalizedPersonnelId },
@@ -132,12 +125,10 @@ const register = async ({
     }
 
     const session = await mongoose.startSession();
-
     let createdUser;
 
     try {
         await session.withTransaction(async () => {
-            // Create pending officer account
             const users = await User.create(
                 [
                     {
@@ -151,7 +142,7 @@ const register = async ({
                         password,
                         role: officerRole._id,
                         accountStatus: "pending",
-                        isActive: true
+                        isActive: false
                     }
                 ],
                 { session }
@@ -159,7 +150,6 @@ const register = async ({
 
             createdUser = users[0];
 
-            // Record account creation in audit log
             await createAuditLog({
                 actor: null,
                 action: "USER_REGISTERED",
@@ -170,7 +160,7 @@ const register = async ({
                     personnelId: normalizedPersonnelId,
                     username: normalizedUsername,
                     accountStatus: "pending",
-                    isActive: true
+                    isActive: false
                 },
                 session
             });
