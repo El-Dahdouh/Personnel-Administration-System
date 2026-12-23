@@ -1,9 +1,14 @@
+
 const PERMISSIONS = {
     // User Management
     USERS_VIEW: "users.view",
     USERS_CREATE: "users.create",
     USERS_UPDATE: "users.update",
     USERS_ACTIVATE: "users.activate",
+
+    // Approval Assignment Management
+    APPROVAL_ASSIGNMENTS_VIEW: "approval_assignments.view",
+    APPROVAL_ASSIGNMENTS_MANAGE: "approval_assignments.manage",
 
     // Leave Management
     LEAVES_CREATE: "leaves.create",

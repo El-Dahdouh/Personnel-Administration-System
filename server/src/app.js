@@ -6,6 +6,7 @@ const cookieParser = require("cookie-parser");
 
 const authRoutes = require("./modules/auth/auth.routes");
 const userRoutes = require("./modules/users/user.routes");
+const assignmentRoutes = require("./modules/approvalAssignments/approval-assignment.routes");
 const dutyTypeRoutes = require("./modules/dutyTypes/duty-type.routes");
 const dutyScheduleRoutes = require("./modules/dutySchedules/duty-schedule.routes");
 const dutyExchangeRoutes = require("./modules/dutyExchanges/duty-exchange.routes");
@@ -35,6 +36,7 @@ app.use(cookieParser());
 // API routes
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/approval-assignments", assignmentRoutes);
 app.use("/api/duty-types", dutyTypeRoutes);
 app.use("/api/duty-schedules", dutyScheduleRoutes);
 app.use("/api/duty-exchanges", dutyExchangeRoutes);
