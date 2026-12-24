@@ -107,6 +107,11 @@ const getCurrentUser = async (req, res) => {
     try {
         const user = await authService.getCurrentUser(req.user._id);
 
+        // Preserve effective permissions calculated by verifyToken.
+        if (user.role && req.user.role) {
+            user.role.permissions = req.user.role.permissions;
+        }
+
         return res.status(200).json({
             success: true,
             data: { user }
